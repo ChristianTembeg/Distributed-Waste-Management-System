@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: DWMS Gateway - Tenant CRUD API
   version: 1.0.0
-  description: Tenant management endpoints for the DWMS gateway service (Feature 15).
+  description: Tenant management endpoints for the DWMS gateway service (Feature 15, obj3).
 servers:
   - url: /api/v1
     description: Gateway API v1 prefix
