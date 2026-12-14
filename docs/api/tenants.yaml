@@ -1,10 +1,10 @@
 openapi: 3.1.0
 info:
   title: DWMS Gateway - Tenant CRUD (Feature 15)
-  version: 0.1.0
+  version: 0.2.0
   contact:
     name: Christian Tembeg (IMP, feat/obj3/tenant-crud)
-  summary: Multi-tenant organization CRUD and suspension endpoints served by the PS gateway.
+  summary: Multi-tenant organization CRUD and lifecycle endpoints served by the PS gateway.
   description: |
     Tenant lifecycle management for the DWMS PS gateway (**Feature 15**, branch `feat/obj3/tenant-crud`).
     Depends on Feature 12 (JWT login & refresh) and integrates with Feature 16 (RBAC) and
@@ -15,9 +15,13 @@ info:
     - The gateway validates the JWT bearer token and injects `X-User-Id` and `X-Tenant-Id`.
       Clients must never send these headers; they are stripped at the edge (Rule G1).
     - Every response carries `X-Request-Id`. Every error uses the uniform envelope
-      `{"error": {"code", "message", "request_id"}}`.
+      `{"error": {"code", "message", "request_id"}}` with lowercase `snake_case` codes.
     - `tenant_id` is treated as an opaque string (UUIDs or slugs are accepted).
-    - Write operations (`create`, `update`, `suspend`, `delete`) require the `admin` role.
+    - Authorization scope:
+      - Platform-level admin privileges (e.g. `platform_admin`, finalized in `#197`) are required to list all tenants,
+        create new tenants, suspend, reactivate, or delete any tenant.
+      - A tenant-scoped `admin` may only read (`GET /tenants/{tenantId}`) or update metadata (`PATCH /tenants/{tenantId}`)
+        for their own tenant (`403 tenant_forbidden` on any other tenant or lifecycle operation).
     - `POST /tenants` accepts an optional `Idempotency-Key` header so retries do not create duplicates.
   x-objective: 3
   x-feature: 15
@@ -37,29 +41,30 @@ paths:
       operationId: listTenants
       summary: List tenants visible to the authenticated caller
       description: >
-        Safe and idempotent. Returns all tenants for `admin` callers, or the caller's
-        scoped tenant(s) otherwise (Rule G4/G5).
+        Safe and idempotent. Returns all tenants for platform-level admin callers, or the caller's
+        own scoped tenant otherwise (Rule G4/G5). Uses the standard `{ items, next_cursor }` envelope.
       parameters:
         - $ref: "#/components/parameters/StatusFilter"
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
-          description: List of tenants.
+          description: Paginated list of tenants.
           headers:
             X-Request-Id: { $ref: "#/components/headers/XRequestId" }
           content:
             application/json:
               schema:
                 type: object
-                required: [tenants]
+                required: [items]
                 properties:
-                  tenants:
+                  items:
                     type: array
                     items: { $ref: "#/components/schemas/Tenant" }
                   next_cursor:
                     type: [string, "null"]
                     description: Opaque pagination cursor, or null if no more items.
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
@@ -67,9 +72,9 @@ paths:
     post:
       tags: [Tenants]
       operationId: createTenant
-      summary: Create a new tenant (admin only)
+      summary: Create a new tenant (platform admin only)
       description: >
-        Creates a tenant in `active` status. Restricted to the `admin` role.
+        Creates a tenant in `active` status. Restricted to platform-level admin privileges.
         Supports `Idempotency-Key` to prevent duplicate creation on retry.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -107,7 +112,7 @@ paths:
       operationId: getTenant
       summary: Get a tenant by ID
       description: >
-        Safe and idempotent. Admins can read any tenant; non-admin callers can only read
+        Safe and idempotent. Platform admins can read any tenant; tenant-scoped callers can only read
         their own tenant (`403 tenant_forbidden` otherwise).
       responses:
         "200":
@@ -125,10 +130,11 @@ paths:
     patch:
       tags: [Tenants]
       operationId: updateTenant
-      summary: Update a tenant (admin only)
+      summary: Update tenant metadata (platform admin or own tenant admin)
       description: >
-        Partially updates a tenant's mutable attributes (`name`, `slug`, `status`, `metadata`).
-        Restricted to the `admin` role.
+        Partially updates a tenant's mutable metadata attributes (`name`, `slug`, `metadata`).
+        Lifecycle transitions (`suspend`, `reactivate`, `delete`) are excluded from `PATCH` and must use
+        their dedicated endpoints. Allowed for platform admins or an `admin` of that specific tenant.
       requestBody:
         required: true
         content:
@@ -155,13 +161,15 @@ paths:
     delete:
       tags: [Tenants]
       operationId: deleteTenant
-      summary: Delete a tenant (admin only)
+      summary: Soft-delete a suspended tenant (platform admin only)
       description: >
-        Deletes a tenant resource (or marks it permanently deleted). Restricted to the `admin` role.
-        Returns `204` with an empty body on success.
+        Marks a tenant as permanently `deleted` (soft-delete) while preserving its opaque `tenant_id`
+        so downstream services retain referential integrity and audit history (Rule G6).
+        Requires the tenant to be in `suspended` status first; calling `DELETE` on an `active` or
+        already `deleted` tenant returns `409 tenant_conflict`. Restricted to platform-level admin privileges.
       responses:
         "204":
-          description: Tenant deleted.
+          description: Tenant soft-deleted.
           headers:
             X-Request-Id: { $ref: "#/components/headers/XRequestId" }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -176,11 +184,12 @@ paths:
     post:
       tags: [Tenants]
       operationId: suspendTenant
-      summary: Suspend an active tenant (admin only)
+      summary: Suspend an active tenant (platform admin only)
       description: >
-        Transitions a tenant's status to `suspended`. Once suspended, non-admin requests scoped
+        Transitions an `active` tenant to `suspended`. Once suspended, non-admin requests scoped
         to this tenant are rejected with `403 tenant_suspended` by `tenant-guard`.
-        Restricted to the `admin` role.
+        Returns `409 tenant_conflict` if the tenant is already `suspended` or `deleted`.
+        Restricted to platform-level admin privileges.
       requestBody:
         required: false
         content:
@@ -197,6 +206,31 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/TenantResponse" }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /tenants/{tenantId}/reactivate:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+    post:
+      tags: [Tenants]
+      operationId: reactivateTenant
+      summary: Reactivate a suspended tenant (platform admin only)
+      description: >
+        Transitions a `suspended` tenant back to `active` and clears `suspended_reason`.
+        Returns `409 tenant_conflict` if the tenant is already `active` or has been `deleted`.
+        Restricted to platform-level admin privileges.
+      responses:
+        "200":
+          description: Tenant reactivated.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/XRequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TenantResponse" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -250,8 +284,10 @@ components:
   schemas:
     TenantStatus:
       type: string
-      enum: [active, suspended, inactive]
-      description: Lifecycle status of the tenant.
+      enum: [active, suspended, deleted]
+      description: >
+        Lifecycle status of the tenant: `active` (normal operation), `suspended` (temporarily blocked
+        from non-admin traffic; prerequisite before deletion), or `deleted` (permanently soft-deleted).
 
     TenantCreate:
       type: object
@@ -288,8 +324,6 @@ components:
           minLength: 1
           maxLength: 120
           pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$"
-        status:
-          $ref: "#/components/schemas/TenantStatus"
         metadata:
           type: object
           additionalProperties: true
@@ -344,19 +378,19 @@ components:
           type: object
           required: [code, message, request_id]
           properties:
-            code: { type: string, description: Stable machine-readable code (e.g. VALIDATION_ERROR, TENANT_NOT_FOUND). }
+            code: { type: string, description: Stable lowercase snake_case error code (e.g. bad_request, validation_error, tenant_not_found). }
             message: { type: string, description: Human-readable; never a stack trace. }
             request_id: { type: string }
 
   responses:
     BadRequest:
-      description: Malformed request or validation error.
+      description: Malformed request syntax or invalid query/header parameter.
       headers:
         X-Request-Id: { $ref: "#/components/headers/XRequestId" }
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
-          example: { error: { code: VALIDATION_ERROR, message: Invalid tenant payload., request_id: 01HVXL } }
+          example: { error: { code: bad_request, message: Malformed request parameters., request_id: 01HVXL } }
     Unauthorized:
       description: No JWT, or it is expired or invalid. The client must re-authenticate.
       headers:
@@ -366,13 +400,13 @@ components:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
           example: { error: { code: unauthorized, message: Access token expired., request_id: 01HVXL } }
     Forbidden:
-      description: Authenticated but not allowed (requires `admin` role, wrong tenant, or suspended tenant).
+      description: Authenticated but not allowed (insufficient admin scope, wrong tenant, or suspended tenant).
       headers:
         X-Request-Id: { $ref: "#/components/headers/XRequestId" }
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
-          example: { error: { code: tenant_forbidden, message: Requires the admin role., request_id: 01HVXL } }
+          example: { error: { code: tenant_forbidden, message: Insufficient permissions for this tenant operation., request_id: 01HVXL } }
     NotFound:
       description: The requested tenant does not exist.
       headers:
@@ -380,15 +414,15 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
-          example: { error: { code: TENANT_NOT_FOUND, message: Tenant not found., request_id: 01HVXL } }
+          example: { error: { code: tenant_not_found, message: Tenant not found., request_id: 01HVXL } }
     Conflict:
-      description: State conflict (for example duplicate tenant slug or tenant already suspended).
+      description: State conflict (for example duplicate tenant slug, invalid lifecycle transition, or deleting an active tenant).
       headers:
         X-Request-Id: { $ref: "#/components/headers/XRequestId" }
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
-          example: { error: { code: tenant_conflict, message: A tenant with this slug already exists., request_id: 01HVXL } }
+          example: { error: { code: tenant_conflict, message: Operation conflicts with current tenant state., request_id: 01HVXL } }
     Unprocessable:
       description: Valid JSON shape, but a field value violates domain constraints.
       headers:
@@ -396,7 +430,7 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorEnvelope" }
-          example: { error: { code: VALIDATION_ERROR, message: Invalid slug format., request_id: 01HVXL } }
+          example: { error: { code: validation_error, message: Invalid slug format., request_id: 01HVXL } }
     TooManyRequests:
       description: Rate limit exceeded. Retry after the indicated delay.
       headers:
